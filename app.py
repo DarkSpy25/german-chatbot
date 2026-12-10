@@ -9,7 +9,8 @@ from google.genai import types
 
 load_dotenv()
 
-DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = "gemini-3.5-flash"
 
 BASE_PROMPT = """Du bist ein freundlicher Gesprächspartner für einen Deutschlerner auf Niveau {level}.
 - Antworte immer auf Deutsch, in 2–4 Sätzen, mit Wortschatz und Grammatik auf Niveau {level}.
@@ -59,15 +60,31 @@ def to_contents(messages: list[dict]) -> list[types.Content]:
     ]
 
 
-def stream_reply(client: genai.Client, model: str, system_prompt: str, messages: list[dict]):
-    stream = client.models.generate_content_stream(
-        model=model,
-        contents=to_contents(messages),
-        config=types.GenerateContentConfig(system_instruction=system_prompt, temperature=0.8),
-    )
-    for chunk in stream:
-        if chunk.text:
-            yield chunk.text
+def stream_reply(client: genai.Client, models: list[str], system_prompt: str, messages: list[dict]):
+    """Stream a reply, falling back to the next model if one is overloaded or too slow.
+
+    The free tier often returns 503 "high demand" or stalls, so if a model fails
+    before sending any text we quietly try the next one.
+    """
+    last_error = None
+    for model in models:
+        started = False
+        try:
+            stream = client.models.generate_content_stream(
+                model=model,
+                contents=to_contents(messages),
+                config=types.GenerateContentConfig(system_instruction=system_prompt, temperature=0.8),
+            )
+            for chunk in stream:
+                if chunk.text:
+                    started = True
+                    yield chunk.text
+            return
+        except Exception as e:
+            if started:  # can't take back text already shown, so give up
+                raise
+            last_error = e
+    raise last_error
 
 
 st.set_page_config(page_title="Deutsch-Tutor", page_icon="🇩🇪")
@@ -78,8 +95,8 @@ if not api_key:
     st.error("GEMINI_API_KEY fehlt. Lege eine .env-Datei an (siehe README.md).")
     st.stop()
 
-# Give up after 60 s instead of spinning forever if a request stalls.
-client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60_000))
+# Give up on a stalled request after 30 s (then the fallback model gets a turn).
+client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30_000))
 
 with st.sidebar:
     st.header("Einstellungen")
@@ -111,7 +128,7 @@ if user_text := st.chat_input("Schreib auf Deutsch …"):
     with st.chat_message("assistant"):
         try:
             reply = st.write_stream(
-                stream_reply(client, model, build_system_prompt(level, correction, topic), st.session_state.messages)
+                stream_reply(client, [model, FALLBACK_MODEL], build_system_prompt(level, correction, topic), st.session_state.messages)
             )
         except Exception as e:  # show API errors (bad key, rate limit, unknown model) in the chat
             st.session_state.messages.pop()
